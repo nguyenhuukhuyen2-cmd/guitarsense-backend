@@ -5,4 +5,5 @@ librosa==0.10.2.post1
 numpy>=1.26.0,<2.1.0
 scipy>=1.11.0
 httpx==0.28.1
+beautifulsoup4==4.12.3
 pydantic==2.10.4

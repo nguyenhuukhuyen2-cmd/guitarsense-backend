@@ -7,18 +7,20 @@ import time
 import uuid
 import asyncio
 from pathlib import Path
+from urllib.parse import quote_plus
 from typing import Optional, List, Dict, Any
 
 import httpx
 import numpy as np
 import librosa
 import yt_dlp
+from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="GuitarSense Backend v5", version="5.0.0")
+app = FastAPI(title="GuitarSense Backend v7", version="7.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -31,10 +33,23 @@ app.add_middleware(
 AUDIO_DIR = Path("/tmp/guitarsense_audio")
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 MAX_CACHED_FILES = 12
-MAX_AUDIO_SECONDS = 360  # 6 mins max to keep Render 512MB RAM safe
+MAX_AUDIO_SECONDS = 360
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 NOTES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+}
+
+PLAYING_KEYWORDS = [
+    "điệu", "quạt", "rải", "capo", "bass", "3 2 1", "321", "3-2-1", "3 2 3",
+    "xuống", "lên", "đập", "chuck", "bùm", "chát", "nhịp", "4/4", "6/8", "3/4",
+    "ballad", "bolero", "disco", "slow", "valse", "fox", "rumba", "blues",
+    "móc", "tỉa", "cách đánh", "tông", "tone", "bpm", "fingerstyle", "chuyển"
+]
 
 
 class AnalyzeUrlRequest(BaseModel):
@@ -110,6 +125,345 @@ def match_chroma_vector(vec: np.ndarray) -> str:
     return best_chord
 
 
+def _clean_song_query(q: str) -> str:
+    clean_q = re.sub(r"https?://\S+", "", q)
+    clean_q = re.sub(
+        r"\(.*?\)|\[.*?\]|official|mv|cover|acoustic|guitar|lyrics?|hướng dẫn|cách đánh",
+        "",
+        clean_q,
+        flags=re.I,
+    ).strip()
+    clean_q = re.sub(r"\s+", " ", clean_q)
+    return clean_q or q.strip()
+
+
+def _filter_guitar_comments(raw_texts: List[str], limit: int = 8) -> List[str]:
+    scored = []
+    seen = set()
+    for txt in raw_texts:
+        s = re.sub(r"\s+", " ", txt).strip()
+        if len(s) < 12 or len(s) > 450:
+            continue
+        low = s.lower()
+        if low in seen:
+            continue
+        score = sum(1 for kw in PLAYING_KEYWORDS if kw in low)
+        if score > 0:
+            seen.add(low)
+            scored.append((score, s))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item[1] for item in scored[:limit]]
+
+
+# ==================== 1. HOPAMCHUAN & HOPAMVIET SCRAPER (LYRICS + COMMENTS) ====================
+
+def _extract_comments_from_soup(soup: BeautifulSoup) -> List[str]:
+    candidates = []
+    selectors = [
+        ".comment-content", ".comment-body", ".comment-text", ".comment-item",
+        "#comments p", ".comments-list p", ".cmt-content", "div[class*='comment'] p",
+        ".song-comment", ".user-comment", ".media-body"
+    ]
+    for sel in selectors:
+        for el in soup.select(sel):
+            txt = el.get_text(" ", strip=True)
+            if txt:
+                candidates.append(txt)
+    return _filter_guitar_comments(candidates, limit=8)
+
+
+def _extract_hopamchuan_page(html: str, url: str) -> Optional[Dict[str, Any]]:
+    soup = BeautifulSoup(html, "html.parser")
+    title_el = soup.select_one("h1#song-title, h1.song-title, h1")
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+
+    lyric_el = soup.select_one("#song-lyric .pre, #song-lyric, .song-lyric-note")
+    if not lyric_el:
+        return None
+
+    lines = []
+    chord_lines = lyric_el.select(".chord_lyric_line")
+    if chord_lines:
+        for ln in chord_lines:
+            txt = ln.get_text("", strip=False).strip()
+            if txt:
+                lines.append(txt)
+    else:
+        raw = lyric_el.get_text("\n", strip=False)
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if s:
+                lines.append(s)
+
+    joined = "\n".join(lines)
+    if "[" not in joined or "]" not in joined:
+        return None
+
+    rhythm_el = soup.select_one("#display-rhythm, .rhythm-name, a[href*='rhythm']")
+    rhythm = rhythm_el.get_text(" ", strip=True) if rhythm_el else ""
+    tone_match = re.search(r"\[([A-G][#b]?m?(?:7|maj7|sus[24]|add9)?)\]", joined)
+    tone = tone_match.group(1) if tone_match else ""
+    comments = _extract_comments_from_soup(soup)
+
+    return {
+        "source": "hopamchuan.com",
+        "url": url,
+        "title": title,
+        "rhythm": rhythm,
+        "tone": tone,
+        "raw_lyrics": joined[:5500],
+        "comments": comments,
+    }
+
+
+def _extract_hopamviet_page(html: str, url: str) -> Optional[Dict[str, Any]]:
+    soup = BeautifulSoup(html, "html.parser")
+    title_el = soup.select_one("h1")
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+
+    lyric_el = soup.select_one("#lyric, .lyric, div[id*='lyric']")
+    if not lyric_el:
+        return None
+
+    for sp in lyric_el.select("span.hopamchuan, span.chord, a.chord"):
+        c = sp.get_text(strip=True)
+        if c and not c.startswith("["):
+            sp.string = f"[{c}]"
+
+    raw = lyric_el.get_text("\n", strip=False)
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    joined = "\n".join(lines)
+    if "[" not in joined or "]" not in joined:
+        return None
+
+    rhythm = ""
+    info_text = soup.get_text(" ", strip=True)
+    m_rhy = re.search(r"Điệu:\s*([A-Za-z0-9\s/]+?)(?:\||•|\n|$)", info_text)
+    if m_rhy:
+        rhythm = m_rhy.group(1).strip()[:30]
+
+    tone_match = re.search(r"\[([A-G][#b]?m?(?:7|maj7|sus[24]|add9)?)\]", joined)
+    tone = tone_match.group(1) if tone_match else ""
+    comments = _extract_comments_from_soup(soup)
+
+    return {
+        "source": "hopamviet.vn",
+        "url": url,
+        "title": title,
+        "rhythm": rhythm,
+        "tone": tone,
+        "raw_lyrics": joined[:5500],
+        "comments": comments,
+    }
+
+
+async def fetch_from_hopam_sources(query_or_url: str) -> Optional[Dict[str, Any]]:
+    q = query_or_url.strip()
+    if not q:
+        return None
+
+    async with httpx.AsyncClient(headers=BROWSER_HEADERS, follow_redirects=True, timeout=12.0) as client:
+        if "hopamchuan.com" in q:
+            try:
+                r = await client.get(q)
+                if r.status_code == 200:
+                    return _extract_hopamchuan_page(r.text, str(r.url))
+            except Exception:
+                return None
+
+        if "hopamviet.vn" in q:
+            try:
+                r = await client.get(q)
+                if r.status_code == 200:
+                    return _extract_hopamviet_page(r.text, str(r.url))
+            except Exception:
+                return None
+
+        clean_q = _clean_song_query(q)
+        # Try HopAmChuan search
+        try:
+            sr = await client.get(f"https://hopamchuan.com/search?q={quote_plus(clean_q)}")
+            if sr.status_code == 200:
+                soup = BeautifulSoup(sr.text, "html.parser")
+                a = soup.select_one("a.song-title[href*='/song/'], a[href*='hopamchuan.com/song/']")
+                if a and a.get("href"):
+                    song_url = a["href"]
+                    if song_url.startswith("/"):
+                        song_url = "https://hopamchuan.com" + song_url
+                    pr = await client.get(song_url)
+                    if pr.status_code == 200:
+                        res = _extract_hopamchuan_page(pr.text, song_url)
+                        if res:
+                            return res
+        except Exception:
+            pass
+
+        # Try HopAmViet search
+        try:
+            sr = await client.get(f"https://hopamviet.vn/chord/search.html?s={quote_plus(clean_q)}")
+            if sr.status_code == 200:
+                soup = BeautifulSoup(sr.text, "html.parser")
+                a = soup.select_one("a[href*='/chord/song/']")
+                if a and a.get("href"):
+                    song_url = a["href"]
+                    if song_url.startswith("/"):
+                        song_url = "https://hopamviet.vn" + song_url
+                    pr = await client.get(song_url)
+                    if pr.status_code == 200:
+                        res = _extract_hopamviet_page(pr.text, song_url)
+                        if res:
+                            return res
+        except Exception:
+            pass
+
+    return None
+
+
+# ==================== 2. YOUTUBE TUTORIAL & TRANSCRIPT SCRAPER ====================
+
+def _parse_vtt_to_text(vtt_text: str) -> str:
+    lines = []
+    seen = set()
+    for ln in vtt_text.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("WEBVTT") or s.startswith("Kind:") or s.startswith("Language:") or "-->" in s:
+            continue
+        s = re.sub(r"<[^>]+>", "", s).strip()
+        if s and s not in seen:
+            seen.add(s)
+            lines.append(s)
+    return " ".join(lines)
+
+
+def _extract_relevant_transcript_snippet(full_text: str, max_chars: int = 1600) -> str:
+    if len(full_text) <= max_chars:
+        return full_text
+    # Prioritize sentences/windows mentioning strumming/picking/capo
+    sentences = re.split(r"(?<=[.!?])\s+|\s{2,}", full_text)
+    if len(sentences) < 3:
+        # Auto-captions often lack punctuation; chunk by 200 chars
+        chunks = [full_text[i : i + 220] for i in range(0, len(full_text), 220)]
+    else:
+        chunks = sentences
+
+    selected = []
+    total = 0
+    # Always keep the opening 400 chars (teachers introduce tone/capo/rhythm first)
+    opening = full_text[:450]
+    selected.append(opening)
+    total += len(opening)
+
+    for ch in chunks:
+        if ch in opening:
+            continue
+        low = ch.lower()
+        if any(kw in low for kw in PLAYING_KEYWORDS):
+            if total + len(ch) > max_chars:
+                break
+            selected.append(ch)
+            total += len(ch)
+    return " ... ".join(selected)
+
+
+def _search_youtube_tutorials_sync(song_name: str, max_videos: int = 3) -> List[Dict[str, Any]]:
+    clean_name = _clean_song_query(song_name)
+    if not clean_name:
+        return []
+
+    search_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": True,
+        "socket_timeout": 10,
+    }
+    video_urls = []
+    try:
+        with yt_dlp.YoutubeDL(search_opts) as ydl:
+            res = ydl.extract_info(f"ytsearch{max_videos}:hướng dẫn guitar {clean_name}", download=False)
+            for entry in (res.get("entries") or []):
+                vid_url = entry.get("url") or entry.get("webpage_url")
+                if vid_url:
+                    if not vid_url.startswith("http"):
+                        vid_url = f"https://www.youtube.com/watch?v={vid_url}"
+                    video_urls.append(vid_url)
+    except Exception:
+        return []
+
+    detail_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
+        "socket_timeout": 10,
+    }
+    tutorials = []
+    for vurl in video_urls[:max_videos]:
+        try:
+            with yt_dlp.YoutubeDL(detail_opts) as ydl:
+                info = ydl.extract_info(vurl, download=False)
+                desc = (info.get("description") or "").strip()
+                chapters = info.get("chapters") or []
+                chap_str = ", ".join(c.get("title", "") for c in chapters[:10] if c.get("title"))
+
+                # Pick Vietnamese or English subtitle URL if available
+                sub_url = None
+                for pool in (info.get("subtitles") or {}, info.get("automatic_captions") or {}):
+                    for lang in ("vi", "vi-VN", "en"):
+                        tracks = pool.get(lang)
+                        if tracks:
+                            for tr in tracks:
+                                if tr.get("ext") in ("vtt", "srv1") and tr.get("url"):
+                                    sub_url = tr["url"]
+                                    break
+                        if sub_url:
+                            break
+                    if sub_url:
+                        break
+
+                tutorials.append({
+                    "title": info.get("title") or "Video hướng dẫn Guitar",
+                    "channel": info.get("uploader") or info.get("channel") or "YouTube",
+                    "url": info.get("webpage_url") or vurl,
+                    "duration": info.get("duration") or 0,
+                    "description": desc[:1400],
+                    "chapters": chap_str,
+                    "sub_url": sub_url,
+                    "transcript_snippet": "",
+                })
+        except Exception:
+            continue
+
+    return tutorials
+
+
+async def fetch_youtube_guitar_tutorials(song_name: str) -> List[Dict[str, Any]]:
+    tutorials = await asyncio.to_thread(_search_youtube_tutorials_sync, song_name, 3)
+    if not tutorials:
+        return []
+
+    # Fetch subtitle snippets concurrently for up to 2 videos
+    async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=8.0) as client:
+        for tut in tutorials[:2]:
+            surl = tut.pop("sub_url", None)
+            if not surl:
+                continue
+            try:
+                r = await client.get(surl)
+                if r.status_code == 200 and r.text:
+                    plain = _parse_vtt_to_text(r.text)
+                    tut["transcript_snippet"] = _extract_relevant_transcript_snippet(plain, 1500)
+            except Exception:
+                pass
+        for tut in tutorials[2:]:
+            tut.pop("sub_url", None)
+
+    return tutorials
+
+
+# ==================== 3. AUDIO DOWNLOAD & ANALYSIS ====================
+
 def download_audio_from_url(url: str, job_id: str) -> Dict[str, Any]:
     out_tpl = str(AUDIO_DIR / f"{job_id}.%(ext)s")
     ydl_opts = {
@@ -142,16 +496,10 @@ def download_audio_from_url(url: str, job_id: str) -> Dict[str, Any]:
             raise FileNotFoundError("Không thể tải luồng âm thanh từ đường dẫn này.")
         mp3_path = Path(matches[0])
 
-    return {
-        "path": mp3_path,
-        "title": title,
-        "uploader": uploader,
-        "duration": duration,
-    }
+    return {"path": mp3_path, "title": title, "uploader": uploader, "duration": duration}
 
 
 def analyze_audio_file(audio_path: Path) -> Dict[str, Any]:
-    # sr=16000 keeps memory low for Render Free 512MB RAM
     y, sr = librosa.load(str(audio_path), sr=16000, mono=True, duration=MAX_AUDIO_SECONDS)
     duration = float(librosa.get_duration(y=y, sr=sr))
     if duration < 2.0:
@@ -192,21 +540,17 @@ def analyze_audio_file(audio_path: Path) -> Dict[str, Any]:
         chord_counts[chord] = chord_counts.get(chord, 0) + 1
 
     top_key = max(chord_counts.items(), key=lambda kv: kv[1])[0] if chord_counts else "Am"
-
     onset_env = librosa.onset.onset_strength(y=y, sr=sr)
     mean_onset = float(np.mean(onset_env))
+
     if bpm < 84:
-        style = "Ballad 4/4"
-        pattern = ["D", "-", "D", "U", "-", "U", "D", "U"]
+        style, pattern = "Ballad 4/4", ["D", "-", "D", "U", "-", "U", "D", "U"]
     elif bpm < 105:
-        style = "Pop Acoustic (Có đập dây)"
-        pattern = ["D", "-", "X", "U", "-", "U", "X", "U"]
+        style, pattern = "Pop Acoustic (Đập dây)", ["D", "-", "X", "U", "-", "U", "X", "U"]
     elif mean_onset > 1.35:
-        style = "Disco / Upbeat 4/4"
-        pattern = ["D", "U", "X", "U", "D", "U", "X", "U"]
+        style, pattern = "Disco / Upbeat 4/4", ["D", "U", "X", "U", "D", "U", "X", "U"]
     else:
-        style = "Pop Rock 8 phách"
-        pattern = ["D", "-", "D", "U", "D", "U", "D", "U"]
+        style, pattern = "Pop Rock 8 phách", ["D", "-", "D", "U", "D", "U", "D", "U"]
 
     del y, chroma, onset_env
     gc.collect()
@@ -222,126 +566,172 @@ def analyze_audio_file(audio_path: Path) -> Dict[str, Any]:
     }
 
 
-async def call_gemini_guitar_coach(
+# ==================== 4. STRICT SOURCE-GROUNDED GEMINI EXTRACTOR ====================
+
+def _extract_json_from_text(text: str) -> Dict[str, Any]:
+    cleaned = re.sub(r"^```json\s*|\s*```$", "", text.strip(), flags=re.I)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+async def extract_real_playing_guide(
     api_key: str,
     title: str,
     uploader: str = "",
     detected_bpm: Optional[int] = None,
     detected_key: Optional[str] = None,
-    detected_chords: Optional[List[str]] = None,
+    hopam_data: Optional[Dict[str, Any]] = None,
+    yt_tutorials: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     if not api_key:
         return None
 
-    chord_summary = ", ".join(detected_chords[:24]) if detected_chords else "Chưa phân tích âm thanh"
-    prompt = f"""Bạn là giảng viên Guitar đệm hát chuyên nghiệp tại Việt Nam.
-Hãy phân tích chi tiết, gợi ý **3 kiểu đánh khác nhau** (từ dễ đến nâng cao) VÀ ghép **hợp âm chuẩn vào lời bài hát** (dạng [Am]Lời bài hát...) để người dùng nhìn app vừa đàn vừa hát ngay cho bài hát/bản cover sau:
-- Tên bài / Truy vấn: {title}
-- Người cover / Ca sĩ (nếu có): {uploader or 'Không rõ'}
-- Dữ liệu âm thanh đo được (nếu có): BPM = {detected_bpm or 'Tự ước lượng'}, Tông chính = {detected_key or 'Tự ước lượng'}, Hợp âm đo được = [{chord_summary}].
+    yt_tutorials = yt_tutorials or []
+    comments = (hopam_data or {}).get("comments") or []
 
-Hãy trả về DUY NHẤT một đối tượng JSON hợp lệ (không bọc markdown ```json, không thêm lời bình ngoài JSON) theo đúng cấu trúc sau:
+    # Build real evidence block from HopAmChuan/HopAmViet + YouTube Tutorials
+    evidence_parts = []
+    if hopam_data:
+        evidence_parts.append(
+            f"=== NGUỒN 1: HỢP ÂM & LỜI GỐC TỪ {hopam_data['source']} ({hopam_data['url']}) ===\n"
+            f"- Tên bài: {hopam_data.get('title') or title}\n"
+            f"- Điệu ghi trên trang: {hopam_data.get('rhythm') or 'Không ghi'}\n"
+            f"- Tông: {hopam_data.get('tone') or detected_key or 'Không ghi'}\n"
+            f"- Lời & Hợp âm gốc (GIỮ NGUYÊN 100%):\n\"\"\"\n{hopam_data['raw_lyrics']}\n\"\"\""
+        )
+        if comments:
+            cmt_block = "\n".join(f"  + {c}" for c in comments)
+            evidence_parts.append(
+                f"=== NGUỒN 2: BÌNH LUẬN DẠY CÁCH ĐÁNH TỪ CỘNG ĐỒNG TRÊN {hopam_data['source']} ===\n{cmt_block}"
+            )
+
+    if yt_tutorials:
+        yt_lines = []
+        for idx, t in enumerate(yt_tutorials, 1):
+            yt_lines.append(
+                f"[Video {idx}] Kênh: {t['channel']} | Tiêu đề: {t['title']} | Link: {t['url']}\n"
+                f"  - Mô tả video: {t['description'] or 'Không có'}\n"
+                f"  - Mục lục (Chapters): {t['chapters'] or 'Không có'}\n"
+                f"  - Lời giảng từ phụ đề YouTube: {t['transcript_snippet'] or 'Không có phụ đề'}"
+            )
+        evidence_parts.append(
+            "=== NGUỒN 3: VIDEO HƯỚNG DẪN ĐÁNH GUITAR THỰC TẾ TRÊN YOUTUBE ===\n" + "\n\n".join(yt_lines)
+        )
+
+    has_rich_sources = bool(hopam_data or yt_tutorials)
+    evidence_text = "\n\n".join(evidence_parts) if evidence_parts else (
+        f"Chưa cào trực tiếp được dữ liệu cho '{title}'. Hãy dùng Google Search để tìm bài hướng dẫn guitar thật trên YouTube và bình luận trên hopamchuan.com / hopamviet.vn."
+    )
+
+    prompt = f"""Bạn là bộ máy trích xuất dữ liệu Guitar thực tế.
+NGUYÊN TẮC BẮT BUỘC:
+1. KHÔNG ĐƯỢC TỰ BỊA cách đánh chung chung! Bạn CHỈ ĐƯỢC tổng hợp, trích xuất các cách đánh (điệu quạt chả, công thức rải dây, vị trí kẹp Capo, mẹo chuyển hợp âm) TỪ CÁC NGUỒN THỰC TẾ bên dưới (phụ đề/mô tả video dạy guitar trên YouTube và bình luận của người chơi trên Hợp Âm Chuẩn / Hợp Âm Việt).
+2. Nếu chưa đủ nguồn trực tiếp bên dưới, hãy dùng Google Search để tra chính xác trang hopamchuan.com / hopamviet.vn và các video hướng dẫn guitar trên YouTube.
+3. Với mỗi kiểu đánh trong `playing_styles`, BẮT BUỘC ghi rõ `source_label` (VD: "Kênh Hiển Râu Guitar (YouTube)" hoặc "Bình luận trên hopamchuan.com"), `source_url` (link YouTube hoặc link trang hợp âm nếu có), và `original_quote` (tóm tắt sát nguyên văn hướng dẫn từ nguồn đó).
+4. Nếu có lời & hợp âm gốc từ Hợp Âm Chuẩn / Hợp Âm Việt bên dưới, BẮT BUỘC giữ nguyên 100% hợp âm trong ngoặc vuông `[Am]` đúng vị trí chữ.
+
+DỮ LIỆU THỰC TẾ THU THẬP ĐƯỢC:
+{evidence_text}
+
+Trả về DUY NHẤT một đối tượng JSON hợp lệ (không thêm lời bình ngoài JSON):
 {{
   "song_title": "Tên bài hát - Ca sĩ",
+  "chord_source": "Ghi rõ các nguồn đã tổng hợp (VD: hopamchuan.com + 3 video YouTube)",
   "original_key": "Am",
   "recommended_capo": 0,
   "easy_key": "Am",
-  "bpm": 78,
+  "bpm": {detected_bpm or 78},
   "time_signature": "4/4",
   "difficulty": "Dễ / Trung bình / Khá",
-  "style": "Ballad 4/4",
+  "style": "Tên điệu chính theo video/nguồn",
   "pattern_steps": ["D", "-", "D", "U", "-", "U", "D", "U"],
-  "chords_progression": ["Am", "F", "C", "G", "Am", "F", "C", "G"],
+  "chords_progression": ["Am", "F", "C", "G"],
   "playing_styles": [
     {{
-      "name": "Kiểu 1: Rải dây nhẹ nhàng (Phiên khúc / Mở bài)",
-      "level": "Dễ",
-      "best_for": "Đoạn Verse / Intro nhẹ nhàng",
-      "formula_text": "Bass - 3 - 2 - 3 - 1 - 3 - 2 - 3",
-      "steps": ["B", "-", "D", "U", "-", "U", "D", "U"],
-      "tip": "Rải đều bằng ngón cái (dây bass) và 3 ngón trỏ-giữa-áp út, giữ ngân dây."
-    }},
-    {{
-      "name": "Kiểu 2: Quạt chả Ballad 4/4 chuẩn (Điệp khúc)",
-      "level": "Trung bình",
-      "best_for": "Điệp khúc / Cao trào",
-      "formula_text": "Xuống - Xuống Lên - Lên Xuống Lên",
+      "name": "Tên kiểu đánh theo đúng nguồn (VD: Kiểu rải Verse theo Hiển Râu / Bình luận)",
+      "level": "Dễ / Trung bình / Nâng cao",
+      "best_for": "Đoạn Verse / Điệp khúc / Cả bài",
+      "formula_text": "Công thức rải hoặc quạt cụ thể trích từ nguồn (VD: B 3 2 3 1 3 2 3 hoặc X - X L - L X L)",
       "steps": ["D", "-", "D", "U", "-", "U", "D", "U"],
-      "tip": "Lắc cổ tay đều theo phách 1 & 2 & 3 & 4 &, quạt gọn các dây dưới khi đánh lên."
-    }},
-    {{
-      "name": "Kiểu 3: Quạt chả đập dây Chuck / Biến tấu hiện đại",
-      "level": "Nâng cao",
-      "best_for": "Tạo nhịp trống hiện đại, đánh acoustic chill",
-      "formula_text": "Xuống - Đập Lên - Lên Đập Lên",
-      "steps": ["D", "-", "X", "U", "-", "U", "X", "U"],
-      "tip": "Chặn nhẹ cạnh lòng bàn tay ở phách 2 và 4 để tạo tiếng 'chát' dứt khoát."
+      "source_label": "Tên kênh YouTube hoặc Bình luận hopamchuan.com",
+      "source_url": "https://www.youtube.com/watch?v=...",
+      "original_quote": "Trích dẫn ngắn nguyên văn người dạy / bình luận hướng dẫn cách đánh này",
+      "tip": "Điểm nhấn kỹ thuật rút ra từ nguồn"
     }}
   ],
   "lyrics_with_chords": [
     {{
       "section": "Verse 1",
-      "style_hint": "Dùng Kiểu 1 (Rải dây nhẹ)",
-      "lines": [
-        "[Am]Câu hát mẫu dòng một có [F]chèn hợp âm đúng chữ",
-        "[C]Câu hát mẫu dòng hai chuyển [G]sang hợp âm tiếp theo"
-      ]
-    }},
-    {{
-      "section": "Điệp khúc (Chorus)",
-      "style_hint": "Chuyển sang Kiểu 2 hoặc Kiểu 3 (Quạt chả)",
-      "lines": [
-        "[F]Câu điệp khúc cao trào [G]với hợp âm đặt ngay [Em]trước chữ cần [Am]chuyển"
-      ]
+      "style_hint": "Ghi chú kiểu đánh theo nguồn",
+      "lines": ["[Am]Lời bài hát có [F]hợp âm chuẩn"]
     }}
   ],
-  "tips": [
-    "Mẹo thực chiến 1 ngắn gọn",
-    "Mẹo thực chiến 2 ngắn gọn",
-    "Mẹo thực chiến 3 ngắn gọn"
-  ]
+  "tips": ["Mẹo thực tế trích từ thầy dạy / bình luận 1", "Mẹo 2"]
 }}
 
-Lưu ý bắt buộc:
-- `playing_styles` PHẢI có đúng 3 kiểu đánh khác nhau thực sự phù hợp với bài hát (ví dụ bài 6/8 thì dùng steps 6 phần tử, bài 4/4 dùng steps 8 phần tử).
-- Mảng `steps` và `pattern_steps` CHỈ dùng ký tự: "D" (quạt xuống), "U" (quạt lên), "X" (đập dây), "B" (bass), "-" (nghỉ).
-- `lyrics_with_chords`: Viết đầy đủ các đoạn chính (Verse 1, Pre-Chorus nếu có, Điệp khúc/Chorus, Verse 2/Outro nếu biết rõ lời bài hát) với ký hiệu hợp âm đặt trong ngoặc vuông `[Am]` ngay trước âm tiết cần đổi hợp âm (giống Hợp Âm Chuẩn), dùng tông `easy_key` sau khi kẹp Capo để người chơi dễ bấm nhất.
-- Hợp âm dùng ký hiệu chuẩn ngắn gọn (C, Cm, C7, D, Dm, D7, E, Em, E7, F, Fm, G, G7, A, Am, A7, Bb, Bm, B7).
-- Toàn bộ giải thích viết bằng tiếng Việt tự nhiên."""
+Lưu ý kỹ thuật:
+- Mảng `steps` và `pattern_steps` CHỈ dùng các ký tự: "D" (quạt xuống), "U" (quạt lên), "X" (đập dây), "B" (bass), "-" (nghỉ), gồm 8 bước (nhịp 4/4) hoặc 6 bước (nhịp 3/4, 6/8).
+- Trả về 2–3 kiểu đánh khác nhau NẾU các nguồn thực tế có nhắc đến nhiều cách đánh (ví dụ: 1 cách rải từ bình luận, 1 cách quạt từ video YouTube 1, 1 cách đập dây từ video YouTube 2)."""
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.4,
-            "responseMimeType": "application/json",
-        },
-    }
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = None
-        for attempt in range(3):
-            resp = await client.post(url, json=payload)
-            if resp.status_code not in (503, 429):
-                break
-            await asyncio.sleep(2 * (attempt + 1))
+    async def _post_gemini(with_search: bool):
+        payload: Dict[str, Any] = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.15},
+        }
+        if with_search:
+            payload["tools"] = [{"google_search": {}}]
+        else:
+            payload["generationConfig"]["responseMimeType"] = "application/json"
 
-        if resp.status_code != 200:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Lỗi gọi Gemini API ({resp.status_code}): {resp.text[:220]}",
-            )
-        data = resp.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        text = re.sub(r"^```json\s*|\s*```$", "", text.strip())
-        return json.loads(text)
+        async with httpx.AsyncClient(timeout=50.0) as client:
+            resp = None
+            for attempt in range(3):
+                resp = await client.post(url, json=payload)
+                if resp.status_code not in (503, 429):
+                    break
+                await asyncio.sleep(2 * (attempt + 1))
+            return resp
+
+    # Use Google Search tool as backup if we couldn't scrape HopAmChuan directly
+    use_search = not has_rich_sources or (not hopam_data)
+    resp = await _post_gemini(use_search)
+    if use_search and resp.status_code == 400:
+        resp = await _post_gemini(False)
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Lỗi gọi Gemini API ({resp.status_code}): {resp.text[:220]}",
+        )
+
+    data = resp.json()
+    parts = data["candidates"][0]["content"]["parts"]
+    full_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    result = _extract_json_from_text(full_text)
+
+    # Attach raw scraped reference videos & community comments directly for user transparency
+    result["reference_videos"] = [
+        {"title": t["title"], "channel": t["channel"], "url": t["url"]}
+        for t in yt_tutorials
+    ]
+    result["community_comments"] = comments
+    if hopam_data:
+        result["source_url"] = hopam_data["url"]
+    return result
 
 
 @app.get("/")
 async def root():
     return {
         "status": "ok",
-        "service": "GuitarSense Backend v5",
+        "service": "GuitarSense Backend v7 (YouTube Tutorials + HopAmChuan Comments)",
         "model": GEMINI_MODEL,
         "has_server_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
     }
@@ -360,26 +750,45 @@ async def get_audio(job_id: str):
 @app.post("/api/analyze-url")
 async def analyze_url(req: AnalyzeUrlRequest, request: Request):
     cleanup_old_audio()
+    url_str = req.url.strip()
+    api_key = (req.gemini_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
+
+    # Direct HopAmChuan / HopAmViet URL
+    if "hopamchuan.com" in url_str or "hopamviet.vn" in url_str:
+        hopam_data = await fetch_from_hopam_sources(url_str)
+        if not hopam_data:
+            raise HTTPException(status_code=400, detail="Không lấy được nội dung từ link Hợp Âm này. Hãy dùng ô 'Dán trực tiếp' bên dưới.")
+        yt_tutorials = await fetch_youtube_guitar_tutorials(hopam_data["title"])
+        coach = await extract_real_playing_guide(
+            api_key=api_key, title=hopam_data["title"], hopam_data=hopam_data, yt_tutorials=yt_tutorials
+        ) if api_key else None
+        return {"job_id": None, "title": hopam_data["title"], "audio_url": None, "analysis": None, "coach": coach}
+
     job_id = uuid.uuid4().hex[:12]
     try:
-        dl = await asyncio.to_thread(download_audio_from_url, req.url.strip(), job_id)
+        dl = await asyncio.to_thread(download_audio_from_url, url_str, job_id)
         analysis = await asyncio.to_thread(analyze_audio_file, dl["path"])
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Không thể trích xuất/phân tích link này: {str(e)}")
 
-    api_key = (req.gemini_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
+    search_title = (req.song_hint or dl["title"]).strip()
+    hopam_data, yt_tutorials = await asyncio.gather(
+        fetch_from_hopam_sources(search_title),
+        fetch_youtube_guitar_tutorials(search_title),
+    )
+
     coach = None
     coach_error = None
     if api_key:
         try:
-            detected_chords = [item["chord"] for item in analysis["timeline"]]
-            coach = await call_gemini_guitar_coach(
+            coach = await extract_real_playing_guide(
                 api_key=api_key,
-                title=req.song_hint or dl["title"],
+                title=search_title,
                 uploader=dl["uploader"],
                 detected_bpm=analysis["bpm"],
                 detected_key=analysis["key"],
-                detected_chords=detected_chords,
+                hopam_data=hopam_data,
+                yt_tutorials=yt_tutorials,
             )
         except Exception as ce:
             coach_error = str(ce)
@@ -400,6 +809,17 @@ async def analyze_url(req: AnalyzeUrlRequest, request: Request):
 async def ai_coach(req: AiCoachRequest):
     api_key = (req.gemini_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise HTTPException(status_code=400, detail="Thiếu Gemini API Key. Hãy nhập API Key trong phần Cài đặt của app hoặc trên Render.")
-    coach = await call_gemini_guitar_coach(api_key=api_key, title=req.query.strip())
+        raise HTTPException(status_code=400, detail="Thiếu Gemini API Key. Hãy nhập API Key trên app hoặc trên Render.")
+
+    q = req.query.strip()
+    hopam_data, yt_tutorials = await asyncio.gather(
+        fetch_from_hopam_sources(q),
+        fetch_youtube_guitar_tutorials(q),
+    )
+    coach = await extract_real_playing_guide(
+        api_key=api_key,
+        title=(hopam_data or {}).get("title") or q,
+        hopam_data=hopam_data,
+        yt_tutorials=yt_tutorials,
+    )
     return {"coach": coach}
