@@ -283,7 +283,7 @@ Lưu ý quan trọng:
 - Mảng `chords_progression` dùng ký hiệu hợp âm chuẩn ngắn gọn (VD: C, Cm, C7, D, Dm, D7, E, Em, E7, F, Fm, G, G7, A, Am, A7, Bb, Bm, B7).
 - Toàn bộ nội dung giải thích viết bằng tiếng Việt tự nhiên, dễ hiểu cho người tập đàn."""
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
