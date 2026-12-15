@@ -292,8 +292,14 @@ Lưu ý quan trọng:
         },
     }
 
-    async with httpx.AsyncClient(timeout=35.0) as client:
-        resp = await client.post(url, json=payload)
+async with httpx.AsyncClient(timeout=40.0) as client:
+        resp = None
+        for attempt in range(3):
+            resp = await client.post(url, json=payload)
+            if resp.status_code not in (503, 429):
+                break
+            await asyncio.sleep(2 * (attempt + 1))
+
         if resp.status_code != 200:
             raise HTTPException(
                 status_code=502,
