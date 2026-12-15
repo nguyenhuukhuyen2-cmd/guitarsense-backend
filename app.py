@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="GuitarSense Backend v7.1", version="7.1.0")
+app = FastAPI(title="GuitarSense Backend v8", version="8.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,6 +32,7 @@ app.add_middleware(
 
 AUDIO_DIR = Path("/tmp/guitarsense_audio")
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+COOKIES_PATH = Path("/etc/secrets/cookies.txt")
 MAX_CACHED_FILES = 12
 MAX_AUDIO_SECONDS = 360
 
@@ -155,6 +156,22 @@ def _filter_guitar_comments(raw_texts: List[str], limit: int = 8) -> List[str]:
             scored.append((score, s))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [item[1] for item in scored[:limit]]
+
+
+async def fetch_youtube_oembed(url: str) -> Optional[Dict[str, str]]:
+    """Public YouTube oEmbed endpoint never triggers bot-check on Render IPs."""
+    try:
+        async with httpx.AsyncClient(headers=BROWSER_HEADERS, timeout=8.0) as client:
+            r = await client.get(f"https://www.youtube.com/oembed?url={quote_plus(url)}&format=json")
+            if r.status_code == 200:
+                d = r.json()
+                return {
+                    "title": d.get("title") or "",
+                    "uploader": d.get("author_name") or "",
+                }
+    except Exception:
+        pass
+    return None
 
 
 # ==================== 1. HOPAMCHUAN & HOPAMVIET SCRAPER ====================
@@ -366,13 +383,16 @@ def _search_youtube_tutorials_sync(song_name: str, max_videos: int = 3) -> List[
     if not clean_name:
         return []
 
-    search_opts = {
+    search_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "extract_flat": True,
         "socket_timeout": 10,
     }
+    if COOKIES_PATH.exists():
+        search_opts["cookiefile"] = str(COOKIES_PATH)
+
     video_urls = []
     try:
         with yt_dlp.YoutubeDL(search_opts) as ydl:
@@ -386,7 +406,7 @@ def _search_youtube_tutorials_sync(song_name: str, max_videos: int = 3) -> List[
     except Exception:
         return []
 
-    detail_opts = {
+    detail_opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
@@ -394,6 +414,9 @@ def _search_youtube_tutorials_sync(song_name: str, max_videos: int = 3) -> List[
         "writeautomaticsub": False,
         "socket_timeout": 10,
     }
+    if COOKIES_PATH.exists():
+        detail_opts["cookiefile"] = str(COOKIES_PATH)
+
     tutorials = []
     for vurl in video_urls[:max_videos]:
         try:
@@ -460,7 +483,7 @@ async def fetch_youtube_guitar_tutorials(song_name: str) -> List[Dict[str, Any]]
 
 def download_audio_from_url(url: str, job_id: str) -> Dict[str, Any]:
     out_tpl = str(AUDIO_DIR / f"{job_id}.%(ext)s")
-    ydl_opts = {
+    ydl_opts: Dict[str, Any] = {
         "format": "bestaudio/best",
         "outtmpl": out_tpl,
         "noplaylist": True,
@@ -475,6 +498,9 @@ def download_audio_from_url(url: str, job_id: str) -> Dict[str, Any]:
             }
         ],
     }
+    if COOKIES_PATH.exists():
+        ydl_opts["cookiefile"] = str(COOKIES_PATH)
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         duration = float(info.get("duration") or 0)
@@ -560,23 +586,21 @@ def analyze_audio_file(audio_path: Path) -> Dict[str, Any]:
     }
 
 
-# ==================== 4. ZERO-AI FALLBACK BUILDER (NEVER FAILS ON 429) ====================
+# ==================== 4. ZERO-AI FALLBACK BUILDER ====================
 
 def _guess_pattern_from_text(text: str, default_bpm: int = 78):
     low = (text or "").lower()
     if "6/8" in low or "slow rock" in low or "slowrock" in low:
-        return "Slow Rock 6/8", "6/8", 66, ["D", "D", "U", "D", "D", "U"]
+        return "Slow Rock 6/8", "6/8", 66, ["D", "D", "U", "D", "D", "U"], "pick_68", "strum_68"
     if "3/4" in low or "valse" in low or "waltz" in low:
-        return "Valse 3/4", "3/4", 104, ["B", "-", "D", "U", "D", "U"]
+        return "Valse 3/4", "3/4", 104, ["B", "-", "D", "U", "D", "U"], "valse_34", "valse_34"
     if "bolero" in low:
-        return "Bolero 4/4", "4/4", 68, ["B", "-", "D", "U", "X", "U", "B", "U"]
+        return "Bolero 4/4", "4/4", 68, ["B", "-", "D", "U", "X", "U", "B", "U"], "bolero_strum", "bolero_strum"
     if "disco" in low:
-        return "Disco 4/4", "4/4", 120, ["D", "U", "X", "U", "D", "U", "X", "U"]
-    if "blues" in low:
-        return "Blues Shuffle", "4/4", 92, ["D", "-", "U", "D", "-", "U", "D", "U"]
+        return "Disco 4/4", "4/4", 120, ["D", "U", "X", "U", "D", "U", "X", "U"], "pick_pinch", "disco"
     if "đập" in low or "chuck" in low:
-        return "Ballad Đập dây (Chuck)", "4/4", default_bpm or 82, ["D", "-", "X", "U", "-", "U", "X", "U"]
-    return "Ballad 4/4", "4/4", default_bpm or 78, ["D", "-", "D", "U", "-", "U", "D", "U"]
+        return "Ballad Đập dây (Chuck)", "4/4", default_bpm or 82, ["D", "-", "X", "U", "-", "U", "X", "U"], "pick_ballad", "strum_chuck"
+    return "Ballad 4/4", "4/4", default_bpm or 78, ["D", "-", "D", "U", "-", "U", "D", "U"], "pick_ballad", "strum_ballad"
 
 
 def build_zero_ai_fallback(
@@ -596,14 +620,13 @@ def build_zero_ai_fallback(
         " ".join(comments),
         " ".join((t.get("title", "") + " " + t.get("description", "")) for t in yt_tutorials),
     ])
-    style_name, time_sig, est_bpm, main_steps = _guess_pattern_from_text(combined_text, detected_bpm or 78)
+    style_name, time_sig, est_bpm, main_steps, verse_key, chorus_key = _guess_pattern_from_text(combined_text, detected_bpm or 78)
 
     capo = 0
     m_capo = re.search(r"capo\s*(?:ngăn|fret)?\s*(\d)", combined_text, flags=re.I)
     if m_capo:
         capo = min(7, int(m_capo.group(1)))
 
-    # Parse lyrics_with_chords directly from raw_lyrics
     sections = []
     all_chords = []
     if raw_lyrics:
@@ -613,9 +636,11 @@ def build_zero_ai_fallback(
             s = ln.strip()
             if not s:
                 if curr_lines:
+                    is_chorus = sec_idx % 2 == 0
                     sections.append({
-                        "section": f"Đoạn {sec_idx}",
-                        "style_hint": f"Gợi ý: {style_name}",
+                        "section": f"Đoạn {sec_idx}" + (" (Cao trào)" if is_chorus else " (Mở đầu/Verse)"),
+                        "style_hint": f"Gợi ý: {'Quạt chả' if is_chorus else 'Rải dây nhẹ'} ({style_name})",
+                        "recommended_style_key": chorus_key if is_chorus else verse_key,
                         "lines": curr_lines,
                     })
                     sec_idx += 1
@@ -626,55 +651,41 @@ def build_zero_ai_fallback(
                 all_chords.extend(c.strip() for c in found)
             curr_lines.append(s)
         if curr_lines:
+            is_chorus = sec_idx % 2 == 0
             sections.append({
                 "section": f"Đoạn {sec_idx}",
-                "style_hint": f"Gợi ý: {style_name}",
+                "style_hint": f"Gợi ý: {'Quạt chả' if is_chorus else 'Rải dây nhẹ'} ({style_name})",
+                "recommended_style_key": chorus_key if is_chorus else verse_key,
                 "lines": curr_lines,
             })
 
     key = (hopam_data or {}).get("tone") or (all_chords[0] if all_chords else None) or detected_key or "Am"
     chords_prog = all_chords[:16] if all_chords else [key, "F", "C", "G"]
 
-    # Build styles from scraped YouTube & comments
-    playing_styles = []
-    if comments:
-        playing_styles.append({
-            "name": f"Cách đánh từ cộng đồng ({hopam_data['source']})",
-            "level": "Thực tế",
-            "best_for": "Theo chia sẻ người chơi",
-            "formula_text": f"{style_name} ({time_sig})",
-            "steps": main_steps,
-            "source_label": f"Bình luận {hopam_data['source']}",
-            "source_url": hopam_data.get("url", ""),
-            "original_quote": comments[0][:220],
-            "tip": "Tham khảo thêm các bình luận cộng đồng ở khung bên dưới.",
-        })
-    if yt_tutorials:
-        t0 = yt_tutorials[0]
-        snippet = t0.get("transcript_snippet") or t0.get("description") or t0.get("title")
-        playing_styles.append({
-            "name": f"Hướng dẫn theo video: {t0['channel']}",
-            "level": "Video mẫu",
-            "best_for": "Xem tay đàn trực tiếp trên YouTube",
-            "formula_text": f"{style_name} • Capo {capo}",
-            "steps": main_steps,
-            "source_label": f"YouTube: {t0['channel']}",
-            "source_url": t0["url"],
-            "original_quote": (snippet or "")[:220],
-            "tip": "Bấm trực tiếp link nguồn để xem tay phải của giảng viên trên YouTube.",
-        })
-    if not playing_styles:
-        playing_styles.append({
-            "name": f"Điệu cơ bản: {style_name}",
-            "level": "Cơ bản",
-            "best_for": "Đệm hát toàn bài",
-            "formula_text": f"{style_name} ({time_sig})",
-            "steps": main_steps,
-            "source_label": (hopam_data or {}).get("source") or "Phân tích trực tiếp",
+    playing_styles = [
+        {
+            "name": "Kiểu 1: Rải dây nhẹ (Verse)",
+            "level": "Dễ",
+            "best_for": "Đoạn mở đầu / Phiên khúc",
+            "formula_text": "Bass - 3 - 2 - 3 - 1 - 3 - 2 - 3" if time_sig == "4/4" else "Bass - 3 - 2 - 1 - 2 - 3",
+            "steps": ["B", "3", "2", "3", "1", "3", "2", "3"] if time_sig == "4/4" else ["B", "3", "2", "1", "2", "3"],
+            "source_label": (hopam_data or {}).get("source") or "Phối tự động",
             "source_url": (hopam_data or {}).get("url", ""),
-            "original_quote": "",
-            "tip": "Tập chậm trước ở 0.75x rồi tăng dần về tốc độ gốc.",
-        })
+            "original_quote": comments[0][:200] if comments else "",
+            "tip": "Rải nhẹ đều tay trước khi vào điệp khúc.",
+        },
+        {
+            "name": f"Kiểu 2: Quạt chả ({style_name})",
+            "level": "Trung bình",
+            "best_for": "Điệp khúc / Cao trào",
+            "formula_text": f"{style_name} ({time_sig})",
+            "steps": main_steps,
+            "source_label": f"YouTube: {yt_tutorials[0]['channel']}" if yt_tutorials else "Phối tự động",
+            "source_url": yt_tutorials[0]["url"] if yt_tutorials else "",
+            "original_quote": (yt_tutorials[0].get("transcript_snippet") or yt_tutorials[0].get("title") or "")[:200] if yt_tutorials else "",
+            "tip": "Chuyển sang quạt chả ở điệp khúc để tạo độ bùng nổ.",
+        },
+    ]
 
     src_parts = []
     if hopam_data:
@@ -685,11 +696,8 @@ def build_zero_ai_fallback(
 
     tips = []
     if ai_error_note:
-        tips.append(f"AI đang tạm quá tải/hết quota ({ai_error_note}), hệ thống đã tự động chuyển sang chế độ lấy dữ liệu trực tiếp từ nguồn để không gián đoạn.")
-    if not sections:
-        tips.append("Trang hợp âm tạm thời chặn tự động tải lời — bạn có thể bấm nút 'Mở HopAmChuan' ở trên, copy lời có [Hợp âm] dán vào khung 'Dán trực tiếp' để lưu chuẩn 100%.")
-    else:
-        tips.append("Đã lấy nguyên văn lời và hợp âm từ nguồn. Bấm vào từng hợp âm trong lời để xem thế bấm và nghe tiếng.")
+        tips.append(f"AI đang tạm quá tải ({ai_error_note}), hệ thống đã tự chuyển sang chế độ lấy nguồn trực tiếp.")
+    tips.append("Bấm nút '🎧 Nghe thử bản đàn ghép toàn bài' để nghe từng đoạn tự động chuyển từ rải dây sang quạt chả, và đổi kiểu đánh trực tiếp trên từng đoạn để so sánh!")
 
     return {
         "song_title": (hopam_data or {}).get("title") or title,
@@ -730,10 +738,7 @@ def _extract_json_from_text(text: str) -> Dict[str, Any]:
 
 async def _call_groq_json(groq_key: str, prompt: str) -> Dict[str, Any]:
     url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {groq_key}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"}
     payload = {
         "model": GROQ_MODEL,
         "temperature": 0.15,
@@ -748,25 +753,20 @@ async def _call_groq_json(groq_key: str, prompt: str) -> Dict[str, Any]:
         if resp.status_code != 200:
             raise RuntimeError(f"Groq {resp.status_code}")
         data = resp.json()
-        text = data["choices"][0]["message"]["content"]
-        return _extract_json_from_text(text)
+        return _extract_json_from_text(data["choices"][0]["message"]["content"])
 
 
 async def _call_gemini_json(gemini_key: str, prompt: str) -> Dict[str, Any]:
-    # IMPORTANT: google_search tool disabled to prevent instant 429 quota exhaustion on Free Tier
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={gemini_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.15,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
     }
     async with httpx.AsyncClient(timeout=40.0) as client:
         resp = None
-        for attempt in range(2):
+        for _ in range(2):
             resp = await client.post(url, json=payload)
-            if resp.status_code != 503:  # Never retry 429 to avoid burning quota
+            if resp.status_code != 503:
                 break
             await asyncio.sleep(2)
         if resp.status_code != 200:
@@ -802,9 +802,7 @@ async def extract_real_playing_guide(
         )
         if comments:
             cmt_block = "\n".join(f"  + {c}" for c in comments[:6])
-            evidence_parts.append(
-                f"=== NGUỒN 2: BÌNH LUẬN DẠY CÁCH ĐÁNH TRÊN {hopam_data['source']} ===\n{cmt_block}"
-            )
+            evidence_parts.append(f"=== NGUỒN 2: BÌNH LUẬN DẠY CÁCH ĐÁNH ===\n{cmt_block}")
 
     if yt_tutorials:
         yt_lines = []
@@ -814,17 +812,28 @@ async def extract_real_playing_guide(
                 f"  - Mô tả: {t['description'][:600] or 'Không có'}\n"
                 f"  - Phụ đề giảng: {t['transcript_snippet'][:700] or 'Không có'}"
             )
-        evidence_parts.append(
-            "=== NGUỒN 3: VIDEO HƯỚNG DẪN YOUTUBE ===\n" + "\n\n".join(yt_lines)
-        )
+        evidence_parts.append("=== NGUỒN 3: VIDEO HƯỚNG DẪN YOUTUBE ===\n" + "\n\n".join(yt_lines))
 
     evidence_text = "\n\n".join(evidence_parts) if evidence_parts else f"Bài hát: {title} ({uploader or 'Không rõ ca sĩ'})."
 
-    prompt = f"""Trích xuất cách đánh Guitar thực tế (Capo, điệu quạt, công thức rải, lời ghép hợp âm) từ dữ liệu thật bên dưới.
+    prompt = f"""Trích xuất cách đánh Guitar thực tế từ nguồn bên dưới và gán đúng kiểu đánh cho TỪNG ĐOẠN bài hát (để app tự tạo bản phối tiếng đàn nghe thử toàn bài).
 NGUYÊN TẮC:
-- Ưu tiên trích nguyên văn cách đánh từ video YouTube và bình luận Hợp Âm Chuẩn bên dưới; ghi rõ `source_label`, `source_url`, `original_quote`.
+- Ưu tiên trích nguyên văn cách đánh từ video YouTube & bình luận Hợp Âm Chuẩn bên dưới; ghi rõ `source_label`, `source_url`, `original_quote`.
 - Nếu có lời & hợp âm gốc bên dưới, GIỮ NGUYÊN 100% hợp âm `[Am]` đúng vị trí chữ.
-- Trả về DUY NHẤT JSON hợp lệ:
+- Với MỖI đoạn trong `lyrics_with_chords`, chọn `recommended_style_key` phù hợp nhất trong danh sách mã sau:
+  * "pick_ballad" (Rải Ballad 4/4: B-3-2-3-1-3-2-3 — hợp Verse nhẹ)
+  * "pick_slow" (Rải chậm 4/4: B-3-2-1-2-3-2-3)
+  * "pick_pinch" (Móc chập Acoustic: B-P-3-P-B-P-3-P — hợp Indie/Chill)
+  * "strum_ballad" (Quạt Ballad 4/4: ↓-↓↑-↑↓↑ — hợp Điệp khúc)
+  * "strum_chuck" (Quạt Đập dây Chuck: ↓-✕↑-↑✕↑ — hợp Điệp khúc hiện đại/Pop)
+  * "strum_pop8" (Quạt Pop Rock 8 phách: ↓-↓↑↓↑↓↑)
+  * "pick_68" (Rải Slow Rock 6/8: B-3-2-1-2-3)
+  * "strum_68" (Quạt Slow Rock 6/8: ↓↓↑↓↓↑)
+  * "valse_34" (Valse 3/4: B-↓↑↓↑)
+  * "bolero_strum" (Bolero 4/4: B-↓↑✕↑B↑)
+  * "disco" (Disco 4/4: ↓↑✕↑↓↑✕↑)
+
+Trả về DUY NHẤT JSON hợp lệ:
 {{
   "song_title": "Tên bài hát - Ca sĩ",
   "chord_source": "Các nguồn đã tổng hợp",
@@ -842,8 +851,8 @@ NGUYÊN TẮC:
       "name": "Tên kiểu đánh theo nguồn",
       "level": "Dễ / Trung bình / Nâng cao",
       "best_for": "Verse / Điệp khúc",
-      "formula_text": "Công thức rải/quạt cụ thể",
-      "steps": ["D", "-", "D", "U", "-", "U", "D", "U"],
+      "formula_text": "Công thức cụ thể (VD: Bass-3-2-3-1-3-2-3 hoặc Xuống - Xuống Lên - Lên Xuống Lên)",
+      "steps": ["B", "3", "2", "3", "1", "3", "2", "3"],
       "source_label": "Tên kênh YouTube hoặc Bình luận",
       "source_url": "Link nguồn",
       "original_quote": "Trích dẫn ngắn từ nguồn",
@@ -851,11 +860,22 @@ NGUYÊN TẮC:
     }}
   ],
   "lyrics_with_chords": [
-    {{"section": "Verse 1", "style_hint": "Kiểu đánh", "lines": ["[Am]Lời bài hát [F]ghép hợp âm"]}}
+    {{
+      "section": "Verse 1",
+      "style_hint": "Rải dây nhẹ (Bass - 3 - 2 - 3 - 1 - 3 - 2 - 3)",
+      "recommended_style_key": "pick_ballad",
+      "lines": ["[Am]Lời bài hát [F]ghép hợp âm"]
+    }},
+    {{
+      "section": "Điệp khúc (Chorus)",
+      "style_hint": "Chuyển quạt chả Ballad",
+      "recommended_style_key": "strum_ballad",
+      "lines": ["[F]Lời điệp khúc [G]cao trào [Em]chuyển [Am]hợp âm"]
+    }}
   ],
   "tips": ["Mẹo 1", "Mẹo 2"]
 }}
-Mảng `steps` CHỈ dùng: "D","U","X","B","-" (8 bước cho 4/4, 6 bước cho 3/4 hoặc 6/8).
+Mảng `steps` CHỈ dùng: "D","U","X","B","1","2","3","4","P","-" (8 bước cho 4/4, 6 bước cho 3/4 hoặc 6/8).
 
 DỮ LIỆU THỰC TẾ:
 {evidence_text}"""
@@ -863,21 +883,18 @@ DỮ LIỆU THỰC TẾ:
     errors = []
     result = None
 
-    # 1. Try Groq first if configured (super fast, generous free quota)
     if groq_key:
         try:
             result = await _call_groq_json(groq_key, prompt)
         except Exception as e:
             errors.append(str(e))
 
-    # 2. Try Gemini if Groq not configured or failed
     if result is None and gemini_key:
         try:
             result = await _call_gemini_json(gemini_key, prompt)
         except Exception as e:
             errors.append(str(e))
 
-    # 3. Zero-AI Fallback: never crash app on 429/503!
     if result is None:
         return build_zero_ai_fallback(
             title=title,
@@ -902,11 +919,12 @@ DỮ LIỆU THỰC TẾ:
 async def root():
     return {
         "status": "ok",
-        "service": "GuitarSense Backend v7.1 (Groq + Gemini + Zero-AI Fallback)",
+        "service": "GuitarSense Backend v8 (Section Arranger + oEmbed Fallback + Groq/Gemini)",
         "gemini_model": GEMINI_MODEL,
         "groq_model": GROQ_MODEL,
         "has_server_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
         "has_server_groq_key": bool(os.getenv("GROQ_API_KEY")),
+        "has_youtube_cookies": COOKIES_PATH.exists(),
     }
 
 
@@ -926,6 +944,7 @@ async def analyze_url(req: AnalyzeUrlRequest, request: Request):
     url_str = req.url.strip()
     api_key = (req.gemini_api_key or "").strip()
 
+    # Direct HopAmChuan / HopAmViet URL
     if "hopamchuan.com" in url_str or "hopamviet.vn" in url_str:
         hopam_data = await fetch_from_hopam_sources(url_str)
         if not hopam_data:
@@ -936,12 +955,24 @@ async def analyze_url(req: AnalyzeUrlRequest, request: Request):
         )
         return {"job_id": None, "title": hopam_data["title"], "audio_url": None, "analysis": None, "coach": coach}
 
+    # Try downloading audio; if YouTube blocks datacenter IP, gracefully fallback via oEmbed!
     job_id = uuid.uuid4().hex[:12]
+    dl = None
+    analysis = None
+    audio_note = None
     try:
         dl = await asyncio.to_thread(download_audio_from_url, url_str, job_id)
         analysis = await asyncio.to_thread(analyze_audio_file, dl["path"])
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Không thể trích xuất/phân tích link này: {str(e)}")
+        oembed = await fetch_youtube_oembed(url_str)
+        if oembed and (oembed.get("title") or req.song_hint):
+            dl = {"title": oembed.get("title") or req.song_hint, "uploader": oembed.get("uploader") or ""}
+            audio_note = "YouTube tạm chặn tải MP3 trên IP server — đã tự động lấy tên bài qua oEmbed để tạo bản phối tiếng đàn nghe thử!"
+        elif req.song_hint:
+            dl = {"title": req.song_hint, "uploader": ""}
+            audio_note = "Không tải được MP3 từ link — đã dùng tên bài gợi ý để tạo bản phối tiếng đàn!"
+        else:
+            raise HTTPException(status_code=400, detail=f"Không thể trích xuất link này: {str(e)}")
 
     search_title = (req.song_hint or dl["title"]).strip()
     hopam_data, yt_tutorials = await asyncio.gather(
@@ -952,19 +983,21 @@ async def analyze_url(req: AnalyzeUrlRequest, request: Request):
     coach = await extract_real_playing_guide(
         api_key=api_key,
         title=search_title,
-        uploader=dl["uploader"],
-        detected_bpm=analysis["bpm"],
-        detected_key=analysis["key"],
+        uploader=dl.get("uploader", ""),
+        detected_bpm=analysis["bpm"] if analysis else None,
+        detected_key=analysis["key"] if analysis else None,
         hopam_data=hopam_data,
         yt_tutorials=yt_tutorials,
     )
+    if audio_note and isinstance(coach, dict):
+        coach.setdefault("tips", []).insert(0, audio_note)
 
     base_url = str(request.base_url).rstrip("/")
     return {
-        "job_id": job_id,
+        "job_id": job_id if analysis else None,
         "title": dl["title"],
-        "uploader": dl["uploader"],
-        "audio_url": f"{base_url}/api/audio/{job_id}",
+        "uploader": dl.get("uploader", ""),
+        "audio_url": f"{base_url}/api/audio/{job_id}" if analysis else None,
         "analysis": analysis,
         "coach": coach,
     }
@@ -973,6 +1006,12 @@ async def analyze_url(req: AnalyzeUrlRequest, request: Request):
 @app.post("/api/ai-coach")
 async def ai_coach(req: AiCoachRequest):
     q = req.query.strip()
+    # If user pasted a YouTube link into the AI Coach button, resolve title via oEmbed first!
+    if "youtube.com" in q or "youtu.be" in q:
+        oembed = await fetch_youtube_oembed(q)
+        if oembed and oembed.get("title"):
+            q = oembed["title"]
+
     hopam_data, yt_tutorials = await asyncio.gather(
         fetch_from_hopam_sources(q),
         fetch_youtube_guitar_tutorials(q),
