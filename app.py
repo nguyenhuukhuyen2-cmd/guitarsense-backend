@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="GuitarSense Backend v9", version="9.0.0")
+app = FastAPI(title="GuitarSense Backend v9.2", version="9.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -64,6 +64,13 @@ class AnalyzeUrlRequest(BaseModel):
 
 class AiCoachRequest(BaseModel):
     query: str
+    gemini_api_key: Optional[str] = None
+
+
+class PatternImageRequest(BaseModel):
+    image_base64: str
+    mime_type: str = "image/jpeg"
+    name_hint: Optional[str] = None
     gemini_api_key: Optional[str] = None
 
 
@@ -804,7 +811,7 @@ async def analyze_with_direct_youtube_or_text(
 async def root():
     return {
         "status": "ok",
-        "service": "GuitarSense Backend v9 (Direct YouTube Video Vision + 16-Beat Ghost Strum)",
+        "service": "GuitarSense Backend v9.2 (Video Vision + Pattern Image Scanner + 16-Beat)",
         "gemini_model": GEMINI_MODEL,
         "groq_model": GROQ_MODEL,
         "has_server_gemini_key": bool(os.getenv("GEMINI_API_KEY")),
@@ -850,3 +857,111 @@ async def ai_coach(req: AiCoachRequest):
         client_gemini_key=req.gemini_api_key,
     )
     return {"coach": coach}
+
+
+@app.post("/api/analyze-pattern-image")
+async def analyze_pattern_image(req: PatternImageRequest):
+    gemini_key = (req.gemini_api_key or "").strip() or os.getenv("GEMINI_API_KEY", "").strip()
+    if not gemini_key:
+        raise HTTPException(status_code=400, detail="Thiếu Gemini API Key trên Render hoặc trong cài đặt app.")
+
+    b64 = (req.image_base64 or "").strip()
+    mime = (req.mime_type or "image/jpeg").strip()
+    if b64.startswith("data:") and "," in b64:
+        header, b64 = b64.split(",", 1)
+        m_mime = re.search(r"data:([^;]+);", header)
+        if m_mime:
+            mime = m_mime.group(1)
+    if len(b64) < 50:
+        raise HTTPException(status_code=400, detail="Dữ liệu ảnh không hợp lệ.")
+
+    hint_line = f"Ghi chú tên điệu từ người dùng: {req.name_hint.strip()}" if req.name_hint else ""
+    prompt = f"""Bạn là chuyên gia đọc ký hiệu quạt chả và móc đập Guitar đệm hát Việt Nam.
+Hãy quan sát thật kỹ hình ảnh sơ đồ mũi tên / công thức đánh guitar đính kèm và chuyển đổi CHÍNH XÁC từng phách sang mảng JSON.
+{hint_line}
+
+QUY ƯỚC KÝ HIỆU BẮT BUỘC cho mảng `steps`:
+- `"D"` = Quạt xuống MẠNH (mũi tên đen to / nét đậm chỉ xuống, chữ X lớn)
+- `"U"` = Quạt lên MẠNH (mũi tên đen to / nét đậm chỉ lên, chữ L lớn)
+- `"d"` = Quạt xuống NHẸ / lướt (mũi tên đỏ nhỏ / màu nhạt / ghost strum chỉ xuống)
+- `"u"` = Quạt lên NHẸ / lướt (mũi tên đỏ nhỏ / màu nhạt / ghost strum chỉ lên)
+- `"X"` = Đập dây / Chặt dây / Chuck / Slap (dấu X, mũi tên có dấu X, chữ "Đập", "Chặt", "Chuck", "Slap")
+- `"P"` = Móc dây / Chập 3 dây dưới cùng lúc (chữ "Móc", "Chập", "Móc 3 dây", ký hiệu móc dây)
+- `"B"` = Gảy dây Bass gốc (chữ "B", "Bass", "Bùm")
+- `"1"`, `"2"`, `"3"`, `"4"` = Rải từng dây đơn lẻ (1=dây e cao nhất, 2=B, 3=G, 4=D)
+- `"-"` = Nghỉ / khoảng trống không chạm dây
+
+QUY TẮC ĐỘ DÀI MẢNG `steps`:
+- Nếu ảnh có 16 ký hiệu / lưới móc kép 4/4 (nhiều mũi tên đỏ nhỏ xen kẽ mũi tên đen to) -> trả về ĐÚNG 16 phần tử (`beats`: `["1","e","&","a","2","e","&","a","3","e","&","a","4","e","&","a"]`).
+- Nếu ảnh là nhịp 4/4 thông thường (quạt cơ bản, móc đập 4/4, bolero, disco) -> trả về ĐÚNG 8 phần tử (`beats`: `["1","&","2","&","3","&","4","&"]`).
+- Nếu ảnh là nhịp 3/4 hoặc 6/8 (Slow Rock, Valse) -> trả về ĐÚNG 6 phần tử (`beats`: `["1","2","3","4","5","6"]`).
+
+Trả về DUY NHẤT một đối tượng JSON hợp lệ:
+{{
+  "name": "Tên điệu gọn đẹp (VD: Ballad 16 phách Hiển Râu, Móc đập Chill 4/4...)",
+  "time_signature": "4/4",
+  "bpm": 78,
+  "steps": ["D","u","d","u","D","u","d","U","d","U","D","u","D","u","D","U"],
+  "beats": ["1","e","&","a","2","e","&","a","3","e","&","a","4","e","&","a"],
+  "formula_text": "Mô tả dễ hiểu bằng chữ (VD: Xuống lướt-lên-xuống-lên, nhấn đen to, đập phách 2 & 4...)",
+  "tip": "Mẹo tay phải cụ thể theo hình (có lưu ý rõ chỗ móc/đập hoặc lướt nhẹ nếu có)",
+  "examples": "Thể loại hoặc tên bài phù hợp (nếu thấy trong ảnh thì ghi đúng tên bài đó)",
+  "chords": ["G", "D", "Em", "C"]
+}}"""
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={gemini_key}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"inlineData": {"mimeType": mime, "data": b64}},
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = None
+        for _ in range(2):
+            resp = await client.post(url, json=payload)
+            if resp.status_code != 503:
+                break
+            await asyncio.sleep(2)
+
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Lỗi Gemini đọc ảnh ({resp.status_code}): {resp.text[:200]}",
+        )
+
+    data = resp.json()
+    parts = data["candidates"][0]["content"]["parts"]
+    full_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    result = _extract_json_from_text(full_text)
+
+    default_16 = ["D", "u", "d", "u", "D", "u", "d", "U", "d", "U", "D", "u", "D", "u", "D", "U"]
+    steps = _sanitize_steps(result.get("steps"), default_16)
+    result["steps"] = steps
+    if len(steps) == 16:
+        result["beats"] = ["1", "e", "&", "a", "2", "e", "&", "a", "3", "e", "&", "a", "4", "e", "&", "a"]
+        result["time_signature"] = "4/4"
+    elif len(steps) == 6:
+        result["beats"] = ["1", "2", "3", "4", "5", "6"]
+        if result.get("time_signature") not in ("3/4", "6/8"):
+            result["time_signature"] = "6/8"
+    else:
+        result["beats"] = ["1", "&", "2", "&", "3", "&", "4", "&"]
+        result["time_signature"] = "4/4"
+
+    result["bpm"] = max(45, min(160, int(result.get("bpm") or 78)))
+    if not isinstance(result.get("chords"), list) or not result["chords"]:
+        result["chords"] = ["G", "D", "Em", "C"]
+    if req.name_hint and req.name_hint.strip():
+        result["name"] = req.name_hint.strip()
+
+    return {"pattern": result}
